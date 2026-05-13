@@ -1,0 +1,477 @@
+import {
+  Injectable,
+  NotFoundException,
+  ForbiddenException,
+  BadRequestException,
+  ConflictException,
+  Logger,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository, SelectQueryBuilder } from 'typeorm';
+import {
+  ContractDto,
+  CreateContractDto,
+  ListResponse,
+  JwtPayload,
+  BuyerTransactionSummaryDto,
+  FarmDto,
+} from '@trustagri/shared';
+import { ContractEntity } from './entities/contract.entity';
+import { ContractQueryDto } from './dto/contract-query.dto';
+import { ContractAuditService } from './contract-audit.service';
+import { ConnectionsService } from '../connections/connections.service';
+
+@Injectable()
+export class ContractsService {
+  private readonly logger = new Logger(ContractsService.name);
+
+  constructor(
+    @InjectRepository(ContractEntity)
+    private readonly contractRepo: Repository<ContractEntity>,
+    private readonly contractAudit: ContractAuditService,
+    private readonly config: ConfigService,
+    private readonly connectionsService: ConnectionsService,
+  ) {}
+
+  /**
+   * Vườn có hợp đồng farmer_trader trạng thái active (đã ký, đang hiệu lực) với thương lái.
+   */
+  async assertTraderFarmLinked(traderId: string, farmId: string): Promise<void> {
+    const ok = await this.contractRepo.exists({
+      where: {
+        partyTraderId: traderId,
+        farmId,
+        contractType: 'farmer_trader',
+        status: 'active',
+      },
+    });
+    if (!ok) {
+      throw new BadRequestException(
+        'Vườn không thuộc hợp đồng nông dân–thương lái đã ký (đang hiệu lực) của bạn.',
+      );
+    }
+  }
+
+  /**
+   * Danh sách vườn từ farm-service — chỉ các farmId có hợp đồng active với trader.
+   */
+  async listTraderLinkedFarms(
+    traderId: string,
+    authorization?: string,
+  ): Promise<FarmDto[]> {
+    const rows = await this.contractRepo
+      .createQueryBuilder('c')
+      .select('c.farmId', 'farmId')
+      .distinct(true)
+      .where('c.partyTraderId = :tid', { tid: traderId })
+      .andWhere('c.contractType = :ctype', { ctype: 'farmer_trader' })
+      .andWhere('c.status = :st', { st: 'active' })
+      .andWhere('c.farmId IS NOT NULL')
+      .andWhere('c.deletedAt IS NULL')
+      .getRawMany();
+
+    const farmIds = rows
+      .map((r: { farmId?: string }) => r.farmId)
+      .filter((id): id is string => Boolean(id));
+
+    if (farmIds.length === 0) {
+      return [];
+    }
+
+    const farmBase = this.config.get<string>(
+      'FARM_SERVICE_URL',
+      'http://farm-service:3003',
+    );
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    if (authorization) {
+      headers.Authorization = authorization;
+    }
+
+    const results = await Promise.all(
+      farmIds.map((id) => this.fetchFarmJson(farmBase, id, headers)),
+    );
+    return results.filter((f): f is FarmDto => f !== null);
+  }
+
+  private async fetchFarmJson(
+    farmBase: string,
+    farmId: string,
+    headers: Record<string, string>,
+  ): Promise<FarmDto | null> {
+    const url = `${farmBase.replace(/\/$/, '')}/api/v1/farms/${farmId}`;
+    try {
+      const res = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) {
+        this.logger.warn(`farm-service GET /farms/${farmId} → ${res.status}`);
+        return null;
+      }
+      return (await res.json()) as FarmDto;
+    } catch (err) {
+      this.logger.warn(
+        `farm-service không đọc được vườn ${farmId}: ${(err as Error).message}`,
+      );
+      return null;
+    }
+  }
+
+  async list(
+    query: ContractQueryDto,
+    user: JwtPayload,
+  ): Promise<ListResponse<ContractDto>> {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+
+    const baseQb = this.buildContractListQuery(query, user);
+
+    const [rows, total] = await baseQb
+      .clone()
+      .orderBy('c.createdAt', 'DESC')
+      .skip((page - 1) * limit)
+      .take(limit)
+      .getManyAndCount();
+
+    let summary: BuyerTransactionSummaryDto | undefined;
+    if (query.includeSummary) {
+      summary = await this.computeContractSummary(baseQb.clone());
+    }
+
+    return {
+      items: rows.map((r) => this.toDto(r)),
+      page,
+      limit,
+      total,
+      ...(summary !== undefined ? { summary } : {}),
+    };
+  }
+
+  private buildContractListQuery(
+    query: ContractQueryDto,
+    user: JwtPayload,
+  ): SelectQueryBuilder<ContractEntity> {
+    const qb = this.contractRepo.createQueryBuilder('c');
+
+    this.applyContractPartyFilters(qb, query, user);
+
+    if (query.status) {
+      qb.andWhere('c.status = :st', { st: query.status });
+    }
+    if (query.from) {
+      qb.andWhere('c.createdAt >= :from', { from: query.from });
+    }
+    if (query.to) {
+      qb.andWhere('c.createdAt <= :to', { to: query.to });
+    }
+
+    return qb;
+  }
+
+  private applyContractPartyFilters(
+    qb: SelectQueryBuilder<ContractEntity>,
+    query: ContractQueryDto,
+    user: JwtPayload,
+  ): void {
+    const resolvedBuyer = this.resolveBuyerIdForContracts(query.buyerId, user);
+
+    if (user.role === 'admin') {
+      if (query.buyerId?.trim().toLowerCase() === 'me') {
+        throw new ForbiddenException('Tham số buyerId=me không dùng với admin');
+      }
+      if (resolvedBuyer) {
+        qb.andWhere('c.partyBuyerId = :adminBuyer', { adminBuyer: resolvedBuyer });
+      }
+      return;
+    }
+
+    const roleFilter = query.role ?? user.role;
+    if (roleFilter !== user.role) {
+      throw new ForbiddenException('Tham số role không khớp vai trò tài khoản');
+    }
+
+    if (user.role === 'farmer') {
+      if (query.buyerId) {
+        throw new BadRequestException('Tham số buyerId không áp dụng cho nông dân');
+      }
+      qb.andWhere('c.partyFarmerId = :uid', { uid: user.sub });
+      return;
+    }
+
+    if (user.role === 'buyer') {
+      const targetBuyer = resolvedBuyer ?? user.sub;
+      qb.andWhere('c.partyBuyerId = :uid', { uid: targetBuyer });
+      return;
+    }
+
+    if (user.role === 'trader') {
+      qb.andWhere('c.partyTraderId = :uid', { uid: user.sub });
+      if (resolvedBuyer) {
+        qb.andWhere('c.partyBuyerId = :bid', { bid: resolvedBuyer });
+      }
+      return;
+    }
+
+    throw new ForbiddenException('Vai trò không được phép xem danh sách hợp đồng');
+  }
+
+  private resolveBuyerIdForContracts(
+    raw: string | undefined,
+    user: JwtPayload,
+  ): string | null {
+    if (raw === undefined || raw === '') {
+      return null;
+    }
+    const trimmed = raw.trim();
+    if (trimmed.toLowerCase() === 'me') {
+      if (user.role !== 'buyer') {
+        throw new ForbiddenException('Tham số buyerId=me chỉ dùng với vai trò buyer');
+      }
+      return user.sub;
+    }
+    if (!this.isUuidV4(trimmed)) {
+      throw new BadRequestException('Tham số buyerId không hợp lệ');
+    }
+    if (user.role === 'buyer' && trimmed !== user.sub) {
+      throw new ForbiddenException('Không được xem hợp đồng của người mua khác');
+    }
+    return trimmed;
+  }
+
+  private isUuidV4(value: string): boolean {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      value,
+    );
+  }
+
+  private async computeContractSummary(
+    qb: SelectQueryBuilder<ContractEntity>,
+  ): Promise<BuyerTransactionSummaryDto> {
+    const raw = await qb
+      .select(
+        'COALESCE(SUM(CASE WHEN c.status = :done THEN c.totalPrice ELSE 0 END), 0)',
+        'totalSpent',
+      )
+      .addSelect('COALESCE(SUM(CASE WHEN c.status = :done THEN 1 ELSE 0 END), 0)', 'completedCount')
+      .setParameter('done', 'completed')
+      .getRawOne();
+
+    // TypeORM returns numeric columns as strings — keep as string to avoid
+    // precision loss for VND amounts that can exceed Number.MAX_SAFE_INTEGER.
+    return {
+      totalSpent: String(raw?.totalSpent ?? '0'),
+      completedCount: Number(raw?.completedCount ?? 0),
+    };
+  }
+
+  async getById(id: string, user: JwtPayload): Promise<ContractDto> {
+    const entity = await this.contractRepo.findOne({ where: { id } });
+    if (!entity) {
+      throw new NotFoundException('Hợp đồng không tồn tại');
+    }
+    this.assertCanAccessContract(entity, user);
+    return this.toDto(entity);
+  }
+
+  async create(dto: CreateContractDto, user: JwtPayload): Promise<ContractDto> {
+    if (user.role === 'trader' && dto.partyTraderId !== user.sub) {
+      throw new ForbiddenException('Thương lái chỉ có thể tạo hợp đồng với partyTraderId là chính mình');
+    }
+
+    this.validateCreateParties(dto);
+
+    const entity = this.contractRepo.create({
+      partyFarmerId: dto.partyFarmerId ?? null,
+      partyTraderId: dto.partyTraderId,
+      partyBuyerId: dto.partyBuyerId ?? null,
+      contractType: dto.contractType,
+      productId: dto.productId ?? null,
+      standardId: dto.standardId ?? null,
+      farmId: dto.farmId ?? null,
+      quantity: dto.quantity,
+      unit: dto.unit,
+      totalPrice: dto.totalPrice,
+      deposit: dto.deposit ?? null,
+      startDate: dto.startDate,
+      endDate: dto.endDate,
+      status: 'pending_signature',
+      terms: dto.terms,
+      orderId: null,
+      proposalId: null,
+      farmerSignedAt: null,
+      traderSignedAt: null,
+      buyerSignedAt: null,
+    });
+
+    const saved = await this.contractRepo.save(entity);
+    await this.contractAudit.logStatusChange(saved.id, null, saved.status, user.sub);
+    return this.toDto(saved);
+  }
+
+  private validateCreateParties(dto: CreateContractDto): void {
+    if (dto.contractType === 'farmer_trader') {
+      if (!dto.partyFarmerId) {
+        throw new BadRequestException('Hợp đồng farmer_trader yêu cầu partyFarmerId');
+      }
+      if (dto.partyBuyerId) {
+        throw new BadRequestException('Hợp đồng farmer_trader không dùng partyBuyerId');
+      }
+    } else {
+      if (!dto.partyBuyerId) {
+        throw new BadRequestException('Hợp đồng trader_buyer yêu cầu partyBuyerId');
+      }
+      if (dto.partyFarmerId) {
+        throw new BadRequestException('Hợp đồng trader_buyer không dùng partyFarmerId');
+      }
+    }
+  }
+
+  private assertCanAccessContract(entity: ContractEntity, user: JwtPayload): void {
+    if (user.role === 'admin') {
+      return;
+    }
+    const uid = user.sub;
+    if (
+      entity.partyFarmerId === uid ||
+      entity.partyTraderId === uid ||
+      entity.partyBuyerId === uid
+    ) {
+      return;
+    }
+    throw new ForbiddenException('Không có quyền xem hợp đồng này');
+  }
+
+  /**
+   * POST /contracts/:id/sign — bên liên quan ký hợp đồng.
+   * Khi cả 2 bên ký xong, status chuyển pending_signature → active.
+   */
+  async sign(id: string, user: JwtPayload): Promise<ContractDto> {
+    const entity = await this.contractRepo.findOne({ where: { id } });
+    if (!entity) {
+      throw new NotFoundException('Hợp đồng không tồn tại');
+    }
+    this.assertCanAccessContract(entity, user);
+
+    if (entity.status !== 'pending_signature') {
+      throw new ConflictException('Hợp đồng không ở trạng thái chờ ký');
+    }
+
+    const now = new Date();
+
+    if (user.role === 'farmer') {
+      if (entity.partyFarmerId !== user.sub) {
+        throw new ForbiddenException('Bạn không phải nông dân trong hợp đồng này');
+      }
+      if (entity.farmerSignedAt) {
+        throw new ConflictException('Bạn đã ký hợp đồng này rồi');
+      }
+      entity.farmerSignedAt = now;
+    } else if (user.role === 'trader') {
+      if (entity.partyTraderId !== user.sub) {
+        throw new ForbiddenException('Bạn không phải thương lái trong hợp đồng này');
+      }
+      if (entity.traderSignedAt) {
+        throw new ConflictException('Bạn đã ký hợp đồng này rồi');
+      }
+      entity.traderSignedAt = now;
+    } else if (user.role === 'buyer') {
+      if (entity.partyBuyerId !== user.sub) {
+        throw new ForbiddenException('Bạn không phải người mua trong hợp đồng này');
+      }
+      if (entity.buyerSignedAt) {
+        throw new ConflictException('Bạn đã ký hợp đồng này rồi');
+      }
+      entity.buyerSignedAt = now;
+    } else {
+      throw new ForbiddenException('Vai trò không được phép ký hợp đồng');
+    }
+
+    // Khi cả 2 bên ký xong → chuyển sang active
+    const bothSigned =
+      entity.contractType === 'farmer_trader'
+        ? entity.farmerSignedAt != null && entity.traderSignedAt != null
+        : entity.traderSignedAt != null && entity.buyerSignedAt != null;
+
+    const previousStatus = entity.status;
+    if (bothSigned) {
+      entity.status = 'active';
+    }
+
+    const saved = await this.contractRepo.save(entity);
+
+    if (saved.status !== previousStatus) {
+      await this.contractAudit.logStatusChange(saved.id, previousStatus, saved.status, user.sub);
+    }
+
+    this.logger.log(`Contract ${id} signed by ${user.sub} (${user.role}); both_signed=${bothSigned}`);
+
+    // Khi cả hai bên ký xong hợp đồng farmer_trader → tự động đánh dấu kết nối là 'signed'
+    if (bothSigned && entity.contractType === 'farmer_trader') {
+      await this.connectionsService
+        .markConnectionSignedByContract(
+          entity.partyFarmerId ?? '',
+          entity.partyTraderId,
+          entity.farmId ?? null,
+        )
+        .catch((err) =>
+          this.logger.warn(
+            `markConnectionSignedByContract failed: ${(err as Error).message}`,
+          ),
+        );
+    }
+
+    return this.toDto(saved);
+  }
+
+  async listAuditLogs(contractId: string, user: JwtPayload): Promise<ContractAuditLogEntryDto[]> {
+    await this.getById(contractId, user);
+    const rows = await this.contractAudit.findByContractId(contractId);
+    return rows.map((r) => ({
+      id: r.id,
+      contractId: r.contractId,
+      previousStatus: r.previousStatus,
+      newStatus: r.newStatus,
+      actorUserId: r.actorUserId,
+      occurredAt: r.occurredAt instanceof Date ? r.occurredAt.toISOString() : String(r.occurredAt),
+    }));
+  }
+
+  private toDto(entity: ContractEntity): ContractDto {
+    return {
+      id: entity.id,
+      partyFarmerId: entity.partyFarmerId ?? undefined,
+      partyTraderId: entity.partyTraderId,
+      partyBuyerId: entity.partyBuyerId ?? undefined,
+      contractType: entity.contractType,
+      productId: entity.productId ?? undefined,
+      standardId: entity.standardId ?? undefined,
+      farmId: entity.farmId ?? undefined,
+      quantity: Number(entity.quantity),
+      unit: entity.unit,
+      totalPrice: Number(entity.totalPrice),
+      deposit: entity.deposit !== null ? Number(entity.deposit) : undefined,
+      startDate: entity.startDate,
+      endDate: entity.endDate,
+      status: entity.status,
+      terms: entity.terms,
+      farmerSignedAt: entity.farmerSignedAt?.toISOString(),
+      traderSignedAt: entity.traderSignedAt?.toISOString(),
+      buyerSignedAt: entity.buyerSignedAt?.toISOString(),
+      createdAt: entity.createdAt.toISOString(),
+      updatedAt: entity.updatedAt.toISOString(),
+    };
+  }
+}
+
+/** Bản ghi audit (JSON camelCase qua Nest). */
+export interface ContractAuditLogEntryDto {
+  id: string;
+  contractId: string;
+  previousStatus: string | null;
+  newStatus: string;
+  actorUserId: string | null;
+  occurredAt: string;
+}
